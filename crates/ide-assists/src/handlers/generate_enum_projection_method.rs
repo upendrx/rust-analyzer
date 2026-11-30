@@ -1,4 +1,5 @@
-use ide_db::assists::GroupLabel;
+use hir::ModuleDef;
+use ide_db::{assists::GroupLabel, famous_defs::FamousDefs};
 use stdx::to_lower_snake_case;
 use syntax::{
     AstNode, Edition,
@@ -50,7 +51,9 @@ pub(crate) fn generate_enum_try_into_method(
         ProjectionProps {
             fn_name_prefix: "try_into",
             self_param: "self",
-            return_prefix: "Result<",
+            return_type_name: "Result",
+            return_type_def: |famous_defs| famous_defs.core_result_Result(),
+            return_prefix: "<",
             return_suffix: ", Self>",
             happy_case: "Ok",
             sad_case: "Err(self)",
@@ -97,7 +100,9 @@ pub(crate) fn generate_enum_as_method(
         ProjectionProps {
             fn_name_prefix: "as",
             self_param: "&self",
-            return_prefix: "Option<&",
+            return_type_name: "Option",
+            return_type_def: |famous_defs| famous_defs.core_option_Option(),
+            return_prefix: "<&",
             return_suffix: ">",
             happy_case: "Some",
             sad_case: "None",
@@ -108,6 +113,9 @@ pub(crate) fn generate_enum_as_method(
 struct ProjectionProps {
     fn_name_prefix: &'static str,
     self_param: &'static str,
+    /// Name of the wrapper type in the prelude, used if it cannot be resolved.
+    return_type_name: &'static str,
+    return_type_def: fn(&FamousDefs<'_, '_>) -> Option<hir::Enum>,
     return_prefix: &'static str,
     return_suffix: &'static str,
     happy_case: &'static str,
@@ -146,12 +154,27 @@ fn generate_enum_projection_method(
         assist_description,
         target,
         |builder| {
+            // The prelude name of the return type may be shadowed (e.g. by a `type Result<T> = ...`
+            // alias), so find a path to the actual `core` type that is valid in the enum's module.
+            let return_type = ctx
+                .sema
+                .to_def(&variant.parent_enum())
+                .and_then(|enum_| {
+                    let module = enum_.module(ctx.db());
+                    let krate = module.krate(ctx.db());
+                    let wrapper = (props.return_type_def)(&FamousDefs(&ctx.sema, krate))?;
+                    let cfg = ctx.config.find_path_config(ctx.sema.is_nightly(krate));
+                    let path = module.find_path(ctx.db(), ModuleDef::from(wrapper), cfg)?;
+                    Some(path.display(ctx.db(), krate.edition(ctx.db())).to_string())
+                })
+                .unwrap_or_else(|| props.return_type_name.to_owned());
+
             let vis = parent_enum.visibility().map_or(String::new(), |v| format!("{v} "));
             let must_use = if ctx.config.assist_emit_must_use { "#[must_use]\n" } else { "" };
 
             let fn_items: Vec<ast::AssocItem> = methods
                 .iter()
-                .map(|method| build_fn_item(method, &vis, must_use, &props))
+                .map(|method| build_fn_item(method, &vis, must_use, &return_type, &props))
                 .collect();
 
             if let Some(impl_def) = &impl_def {
@@ -182,13 +205,14 @@ fn build_fn_item(
     method: &Method,
     vis: &str,
     must_use: &str,
+    return_type: &str,
     props: &ProjectionProps,
 ) -> ast::AssocItem {
     let Method { pattern_suffix, field_type, bound_name, fn_name, variant_name } = method;
     let ProjectionProps { self_param, return_prefix, return_suffix, happy_case, sad_case, .. } =
         props;
     let fn_text = format!(
-        "{must_use}{vis}fn {fn_name}({self_param}) -> {return_prefix}{field_type}{return_suffix} {{
+        "{must_use}{vis}fn {fn_name}({self_param}) -> {return_type}{return_prefix}{field_type}{return_suffix} {{
     if let Self::{variant_name}{pattern_suffix} = self {{
         {happy_case}({bound_name})
     }} else {{
@@ -395,6 +419,70 @@ impl Value {
     }
 
     #[test]
+    fn test_generate_enum_try_into_shadowed_result() {
+        check_assist(
+            generate_enum_try_into_method,
+            r#"
+//- minicore: result
+use core::result::Result as StdResult;
+
+type Result<T> = StdResult<T, ()>;
+
+enum Value {
+    Number(i32),
+    Text(String)$0,
+}"#,
+            r#"
+use core::result::Result as StdResult;
+
+type Result<T> = StdResult<T, ()>;
+
+enum Value {
+    Number(i32),
+    Text(String),
+}
+
+impl Value {
+    fn try_into_text(self) -> StdResult<String, Self> {
+        if let Self::Text(v) = self {
+            Ok(v)
+        } else {
+            Err(self)
+        }
+    }
+}"#,
+        );
+    }
+
+    #[test]
+    fn test_generate_enum_try_into_with_minicore() {
+        check_assist(
+            generate_enum_try_into_method,
+            r#"
+//- minicore: result
+enum Value {
+    Number(i32),
+    Text(String)$0,
+}"#,
+            r#"
+enum Value {
+    Number(i32),
+    Text(String),
+}
+
+impl Value {
+    fn try_into_text(self) -> Result<String, Self> {
+        if let Self::Text(v) = self {
+            Ok(v)
+        } else {
+            Err(self)
+        }
+    }
+}"#,
+        );
+    }
+
+    #[test]
     fn test_generate_enum_as_tuple_variant() {
         check_assist(
             generate_enum_as_method,
@@ -446,6 +534,42 @@ impl Value {
     }
 
     fn as_text(&self) -> Option<&String> {
+        if let Self::Text(v) = self {
+            Some(v)
+        } else {
+            None
+        }
+    }
+}"#,
+        );
+    }
+
+    #[test]
+    fn test_generate_enum_as_shadowed_option() {
+        check_assist(
+            generate_enum_as_method,
+            r#"
+//- minicore: option
+use core::option::Option as StdOption;
+
+struct Option;
+
+enum Value {
+    Number(i32),
+    Text(String)$0,
+}"#,
+            r#"
+use core::option::Option as StdOption;
+
+struct Option;
+
+enum Value {
+    Number(i32),
+    Text(String),
+}
+
+impl Value {
+    fn as_text(&self) -> StdOption<&String> {
         if let Self::Text(v) = self {
             Some(v)
         } else {
